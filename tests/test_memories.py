@@ -278,7 +278,8 @@ class TestMemoryPersistence:
         ]
 
     def test_loads_old_per_user_files_as_global(
-        self, isolated_memory_file: Path
+        self,
+        isolated_memory_file: Path,
     ) -> None:
         """Test that existing per-user entries become shared memories."""
         payload = {

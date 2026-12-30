@@ -564,7 +564,8 @@ def _build_agent_toolsets() -> list[Any]:
 
     try:
         inet_toolset = MCPToolset(
-            "https://www.inet.se/agent/guest/mcp", id="inet"
+            "https://www.inet.se/agent/guest/mcp",
+            id="inet",
         ).filtered(
             lambda _ctx, tool_def: tool_def.name in INET_MCP_PRODUCT_TOOLS,
         )
@@ -572,13 +573,15 @@ def _build_agent_toolsets() -> list[Any]:
         logger.exception("Failed to configure Inet MCP toolset")
     else:
         logger.info(
-            "Inet MCP toolset enabled for %s", "https://www.inet.se/agent/guest/mcp"
+            "Inet MCP toolset enabled for %s",
+            "https://www.inet.se/agent/guest/mcp",
         )
         toolsets.append(inet_toolset)
 
     try:
         ttvdrops_toolset = MCPToolset(
-            "https://ttvdrops.lovinator.space/mcp", id="ttvdrops"
+            "https://ttvdrops.lovinator.space/mcp",
+            id="ttvdrops",
         )
     except Exception:
         logger.exception("Failed to configure TTVDrops MCP toolset")

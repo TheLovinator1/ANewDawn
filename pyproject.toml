@@ -47,9 +47,9 @@ lint.ignore = [
     # Conflicting lint rules when using Ruff's formatter
     # https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules
     "missing-trailing-comma",                    # Checks for the absence of trailing commas.
-    "prohibited-trailing-comma",                 # Checks for the presence of prohibited trailing commas.
+    "unnecessary-trailing-comma",                # Checks for unnecessary trailing commas.
     "docstring-tab-indentation",                 # Checks for docstrings that are indented with tabs.
-    "triple-single-quotes",                      # Checks for docstrings that use '''triple single quotes''' instead of """triple double quotes""".
+    "unconventional-docstring-quotes",           # Checks for unusual docstring quotes.
     "indentation-with-invalid-multiple",         # Checks for indentation with a non-multiple of 4 spaces.
     "indentation-with-invalid-multiple-comment", # Checks for indentation of comments with a non-multiple of 4 spaces.
     "over-indented",                             # Checks for over-indented code.
@@ -68,7 +68,7 @@ lint.ignore = [
     "ARG",                                       # Unused function args -> fixtures nevertheless are functionally relevant...
     "FBT",                                       # Don't care about booleans as positional arguments in tests, e.g. via @pytest.mark.parametrize()
     "magic-value-comparison",                    # Magic value used in comparison, ...
-    "no-self-use",                               # Method could be a function, class method, or static method
+    "unused-self",                               # Method could be a function, class method, or static method
     "assert",                                    # asserts allowed in tests...
     "suspicious-non-cryptographic-random-usage", # Standard pseudo-random generators are not suitable for cryptographic purposes
 ]

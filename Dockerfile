@@ -43,7 +43,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONHASHSEED=random \
     DATA_DIR=/app/data \
     WEB_HOST=0.0.0.0 \
-    WEB_PORT=18423
+    WEB_PORT=18423 \
+    MCP_HOST=0.0.0.0 \
+    MCP_PORT=18424
 
 USER app
 

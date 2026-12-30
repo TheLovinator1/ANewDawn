@@ -29,6 +29,7 @@ import numpy as np
 import openai
 import psutil
 import sentry_sdk
+import uvicorn
 from aiohttp import web
 from discord import Forbidden
 from discord import HTTPException
@@ -36,6 +37,7 @@ from discord import Member
 from discord import NotFound
 from discord import app_commands
 from dotenv import load_dotenv
+from mcp.server.mcpserver import MCPServer
 from pydantic_ai import Agent
 from pydantic_ai import ImageUrl
 from pydantic_ai.mcp import MCPToolset
@@ -86,6 +88,9 @@ deepseek_base_url: str = "https://api.deepseek.com"
 BOT_USER_ID: str = "345000831499894795"
 web_host: str = os.getenv("WEB_HOST", "0.0.0.0")  # ruff: ignore[hardcoded-bind-all-interfaces]
 web_port: int = int(os.getenv("WEB_PORT", "18423"))
+mcp_host: str = os.getenv("MCP_HOST", "0.0.0.0")  # ruff: ignore[hardcoded-bind-all-interfaces]
+mcp_port: int = int(os.getenv("MCP_PORT", "18424"))
+mcp_auth_token: str = os.getenv("MCP_AUTH_TOKEN", "")
 
 recent_messages: dict[str, deque[tuple[str, str, dt.datetime]]] = {}
 last_trigger_time: dict[str, dict[str, dt.datetime]] = {}
@@ -1622,12 +1627,15 @@ class LoviBotClient(discord.Client):
         # The tree stores all the commands and subcommands
         self.tree: app_commands.CommandTree[Self] = app_commands.CommandTree(self)
         self._web_runner: web.AppRunner | None = None
+        self._mcp_server: uvicorn.Server | None = None
+        self._mcp_task: asyncio.Task[None] | None = None
 
     async def setup_hook(self) -> None:
-        """Load saved memories, sync commands globally, and start the web UI."""
+        """Load saved memories, sync commands, and start the web UI and MCP server."""
         load_memories()
         await self.tree.sync()
         await self.start_web_server()
+        await self.start_mcp_server()
 
     async def start_web_server(self) -> None:
         """Start the aiohttp web UI server."""
@@ -1639,11 +1647,32 @@ class LoviBotClient(discord.Client):
         self._web_runner = runner
         logger.info("Web UI listening on http://%s:%s", web_host, web_port)
 
+    async def start_mcp_server(self) -> None:
+        """Start the MCP server over Streamable HTTP."""
+        app = create_mcp_app(self)
+        config = uvicorn.Config(
+            app,
+            host=mcp_host,
+            port=mcp_port,
+            log_level="info",
+            access_log=False,
+        )
+        uvicorn_server = uvicorn.Server(config)
+        self._mcp_server = uvicorn_server
+        self._mcp_task = asyncio.create_task(uvicorn_server.serve())
+        logger.info("MCP server listening on http://%s:%s/mcp", mcp_host, mcp_port)
+
     async def close(self) -> None:
-        """Stop the web UI server and close the Discord client."""
+        """Stop the web UI and MCP servers and close the Discord client."""
         if self._web_runner is not None:
             await self._web_runner.cleanup()
             self._web_runner = None
+        if self._mcp_server is not None:
+            self._mcp_server.should_exit = True
+            if self._mcp_task is not None:
+                await self._mcp_task
+            self._mcp_server = None
+            self._mcp_task = None
         await super().close()
 
     async def on_ready(self) -> None:
@@ -1802,6 +1831,306 @@ intents: discord.Intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 client = LoviBotClient(intents=intents)
+
+
+# MARK: MCP server
+def _find_member_in_guilds(
+    bot_client: discord.Client,
+    user_id: int,
+) -> tuple[Guild, Member] | None:
+    """Find a cached member in a guild the bot is in.
+
+    Args:
+        bot_client: The Discord client.
+        user_id: The Discord user ID to look up.
+
+    Returns:
+        The guild and member if found, otherwise None.
+    """
+    for guild in bot_client.guilds:
+        member = guild.get_member(user_id)
+        if member is not None:
+            return guild, member
+    return None
+
+
+def _list_guilds_payload(bot_client: discord.Client) -> list[dict[str, Any]]:
+    """List the servers the bot is in.
+
+    Args:
+        bot_client: The Discord client.
+
+    Returns:
+        A list of servers with their IDs, names, and member counts.
+    """
+    return [
+        {
+            "id": str(guild.id),
+            "name": guild.name,
+            "member_count": guild.member_count or len(guild.members),
+        }
+        for guild in sorted(bot_client.guilds, key=lambda guild: guild.name.lower())
+    ]
+
+
+def _list_members_payload(
+    bot_client: discord.Client,
+    guild_id: str | None = None,
+) -> list[dict[str, str]]:
+    """List members in the bot's servers, optionally filtered to one server.
+
+    Args:
+        bot_client: The Discord client.
+        guild_id: Optional guild ID to filter by.
+
+    Returns:
+        A list of members with their IDs, usernames, display names, and server.
+    """
+    bot_user_id = bot_client.user.id if bot_client.user else None
+    result: list[dict[str, str]] = []
+    for guild in bot_client.guilds:
+        if guild_id is not None and str(guild.id) != guild_id:
+            continue
+        members = sorted(
+            (m for m in guild.members if not m.bot and m.id != bot_user_id),
+            key=lambda m: m.display_name.lower(),
+        )
+        result.extend(
+            {
+                "id": str(member.id),
+                "name": member.name,
+                "display_name": member.display_name,
+                "guild_id": str(guild.id),
+                "guild_name": guild.name,
+            }
+            for member in members
+        )
+    return result
+
+
+def _list_channels_payload(
+    bot_client: discord.Client,
+    guild_id: str | None = None,
+) -> list[dict[str, str]]:
+    """List text channels in the bot's servers, optionally filtered to one server.
+
+    Args:
+        bot_client: The Discord client.
+        guild_id: Optional guild ID to filter by.
+
+    Returns:
+        A list of text channels with their IDs, names, and server.
+    """
+    result: list[dict[str, str]] = []
+    for guild in bot_client.guilds:
+        if guild_id is not None and str(guild.id) != guild_id:
+            continue
+        channels = sorted(guild.text_channels, key=lambda c: c.name.lower())
+        result.extend(
+            {
+                "id": str(channel.id),
+                "name": channel.name,
+                "guild_id": str(guild.id),
+                "guild_name": guild.name,
+            }
+            for channel in channels
+        )
+    return result
+
+
+def create_mcp_server(bot_client: discord.Client) -> MCPServer:  # ruff: ignore[complex-structure]
+    """Create the MCP server exposing bot tools.
+
+    Args:
+        bot_client: The Discord client used to look up and send messages.
+
+    Returns:
+        The configured MCP server.
+    """
+    server = MCPServer(
+        name="anewdawn",
+        instructions=(
+            "Tools for the ANewDawn Discord bot. Use these to inspect servers, "
+            "members, and channels, and to send direct or channel messages as the bot."
+        ),
+    )
+
+    @server.tool()
+    def list_servers() -> list[dict[str, Any]]:
+        """List the Discord servers the bot is in.
+
+        Returns:
+            The servers with their IDs, names, and member counts.
+        """
+        return _list_guilds_payload(bot_client)
+
+    @server.tool()
+    def list_members(guild_id: str | None = None) -> list[dict[str, str]]:
+        """List non-bot members in the servers the bot is in.
+
+        Args:
+            guild_id: Optional Discord server ID to filter the list.
+
+        Returns:
+            Members with their IDs, usernames, display names, and server.
+        """
+        return _list_members_payload(bot_client, guild_id)
+
+    @server.tool()
+    def list_channels(guild_id: str | None = None) -> list[dict[str, str]]:
+        """List text channels in the servers the bot is in.
+
+        Args:
+            guild_id: Optional Discord server ID to filter the list.
+
+        Returns:
+            Channels with their IDs, names, and server.
+        """
+        return _list_channels_payload(bot_client, guild_id)
+
+    @server.tool()
+    async def send_direct_message(user_id: str, message: str) -> dict[str, Any]:
+        """Send a direct message to a member of one of the bot's servers.
+
+        Args:
+            user_id: The Discord user ID of the recipient.
+            message: The message text to send.
+
+        Returns:
+            A result object with ok status and recipient details, or an error.
+        """
+        if not user_id.isdigit():
+            return {"ok": False, "error": "user_id must be a numeric Discord ID."}
+        if not message.strip():
+            return {"ok": False, "error": "Message cannot be empty."}
+        found = await _find_guild_member(bot_client, int(user_id))
+        if found is None:
+            return {
+                "ok": False,
+                "error": "That user is not in any server with the bot.",
+            }
+        _guild, member = found
+        try:
+            await send_chunked_message(member, message)
+        except Forbidden:
+            return {
+                "ok": False,
+                "error": "Cannot send a direct message to that user.",
+            }
+        except HTTPException as e:
+            return {"ok": False, "error": f"Discord rejected the message: {e}"}
+        return {
+            "ok": True,
+            "recipient_id": str(member.id),
+            "recipient": member.display_name,
+        }
+
+    @server.tool()
+    async def send_channel_message(
+        channel_id: str,
+        message: str,
+    ) -> dict[str, Any]:
+        """Send a message to a text channel in one of the bot's servers.
+
+        Args:
+            channel_id: The Discord channel ID to send to.
+            message: The message text to send.
+
+        Returns:
+            A result object with ok status and channel details, or an error.
+        """
+        if not channel_id.isdigit():
+            return {"ok": False, "error": "channel_id must be a numeric Discord ID."}
+        if not message.strip():
+            return {"ok": False, "error": "Message cannot be empty."}
+        channel: discord.abc.GuildChannel | discord.Thread | None = None
+        for guild in bot_client.guilds:
+            candidate = guild.get_channel(int(channel_id))
+            if candidate is None:
+                candidate = guild.get_thread(int(channel_id))
+            if candidate is not None:
+                channel = candidate
+                break
+        if not isinstance(channel, discord.TextChannel | discord.Thread):
+            return {
+                "ok": False,
+                "error": "That text channel is not in any server with the bot.",
+            }
+        try:
+            await send_chunked_message(channel, message)
+        except Forbidden:
+            return {
+                "ok": False,
+                "error": "The bot does not have permission to send messages there.",
+            }
+        except HTTPException as e:
+            return {"ok": False, "error": f"Discord rejected the message: {e}"}
+        return {
+            "ok": True,
+            "channel_id": str(channel.id),
+            "channel": channel.name,
+        }
+
+    return server
+
+
+def _require_mcp_auth(app: Any) -> Any:
+    """Wrap an ASGI app to require a bearer token when MCP_AUTH_TOKEN is set.
+
+    Args:
+        app: The ASGI application to wrap.
+
+    Returns:
+        The original app when no token is configured, otherwise a guarded app.
+    """
+    if not mcp_auth_token:
+        return app
+
+    expected = f"Bearer {mcp_auth_token}".encode()
+
+    async def guarded(
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        """Check the Authorization header before passing to the app."""
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers", []))
+            if headers.get(b"authorization") != expected:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [(b"content-type", b"application/json")],
+                    },
+                )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b'{"error":"Unauthorized"}',
+                    },
+                )
+                return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def create_mcp_app(bot_client: discord.Client) -> Any:
+    """Create the Streamable HTTP ASGI app for the MCP server.
+
+    Args:
+        bot_client: The Discord client used by the MCP tools.
+
+    Returns:
+        The ASGI app serving MCP at ``/mcp``.
+    """
+    server = create_mcp_server(bot_client)
+    app = server.streamable_http_app(
+        streamable_http_path="/mcp",
+        host=mcp_host,
+    )
+    return _require_mcp_auth(app)
 
 
 # MARK: Web UI

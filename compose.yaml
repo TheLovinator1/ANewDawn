@@ -11,10 +11,12 @@ services:
     read_only: true
     ports:
       - "18423:18423"
+      - "18424:18424"
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN?DISCORD_TOKEN is required}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY?DEEPSEEK_API_KEY is required}
       DATA_DIR: /app/data
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
     volumes:
       - anewdawn_data:/app/data
 

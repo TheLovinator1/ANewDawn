@@ -21,6 +21,7 @@ from typing import Self
 from typing import TypedDict
 from typing import cast
 
+import aiohttp
 import cv2
 import discord
 import httpx
@@ -28,6 +29,7 @@ import numpy as np
 import openai
 import psutil
 import sentry_sdk
+from aiohttp import web
 from discord import Forbidden
 from discord import HTTPException
 from discord import Member
@@ -82,6 +84,8 @@ gitea_base_url: str = os.getenv("GITEA_BASE_URL", "https://git.lovinator.space")
 deepseek_api_key: str = os.getenv("DEEPSEEK_API_KEY", "")
 deepseek_base_url: str = "https://api.deepseek.com"
 BOT_USER_ID: str = "345000831499894795"
+web_host: str = os.getenv("WEB_HOST", "0.0.0.0")  # ruff: ignore[hardcoded-bind-all-interfaces]
+web_port: int = int(os.getenv("WEB_PORT", "18423"))
 
 recent_messages: dict[str, deque[tuple[str, str, dt.datetime]]] = {}
 last_trigger_time: dict[str, dict[str, dt.datetime]] = {}
@@ -1322,7 +1326,7 @@ def build_responses(chat_result: ChatResult | None) -> tuple[str, str]:
 
 
 # MARK: chat
-async def chat(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+async def chat(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: discord.Client,
     user_message: str,
     current_channel: MessageableChannel | InteractionChannel | None,
@@ -1617,11 +1621,30 @@ class LoviBotClient(discord.Client):
 
         # The tree stores all the commands and subcommands
         self.tree: app_commands.CommandTree[Self] = app_commands.CommandTree(self)
+        self._web_runner: web.AppRunner | None = None
 
     async def setup_hook(self) -> None:
-        """Load saved memories and sync commands globally."""
+        """Load saved memories, sync commands globally, and start the web UI."""
         load_memories()
         await self.tree.sync()
+        await self.start_web_server()
+
+    async def start_web_server(self) -> None:
+        """Start the aiohttp web UI server."""
+        app = create_web_app(self)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, web_host, web_port)
+        await site.start()
+        self._web_runner = runner
+        logger.info("Web UI listening on http://%s:%s", web_host, web_port)
+
+    async def close(self) -> None:
+        """Stop the web UI server and close the Discord client."""
+        if self._web_runner is not None:
+            await self._web_runner.cleanup()
+            self._web_runner = None
+        await super().close()
 
     async def on_ready(self) -> None:
         """Event to handle when the bot is ready."""
@@ -1746,7 +1769,7 @@ class LoviBotClient(discord.Client):
                 file=build_thinking_file(chat_result),
             )
 
-    async def on_error(self, event_method: str, /, *args: Any, **kwargs: Any) -> None:  # ruff: ignore[no-self-use]
+    async def on_error(self, event_method: str, /, *args: Any, **kwargs: Any) -> None:  # ruff: ignore[unused-self]
         """Log errors that occur in the bot."""
         # Log the error
         logger.error(
@@ -1772,10 +1795,256 @@ class LoviBotClient(discord.Client):
                     )
 
 
-# Everything enabled except `presences`, `members`, and `message_content`.
+# Everything enabled except `presences`. `members` is required to list server
+# members in the web UI, so enable the Server Members Intent in the Discord
+# developer portal for this bot.
 intents: discord.Intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True
 client = LoviBotClient(intents=intents)
+
+
+# MARK: Web UI
+WEB_UI_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ANewDawn Web UI</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  body { max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  label { display: block; margin: 1rem 0 0.35rem; font-weight: 600; }
+  select, textarea, button { width: 100%; box-sizing: border-box; padding: 0.6rem;
+    border-radius: 6px; border: 1px solid #555; background: #1e1e1e; color: #eee;
+    font: inherit; }
+  textarea { min-height: 8rem; resize: vertical; }
+  button { margin-top: 1rem; background: #5865f2; border: 0; cursor: pointer;
+    font-weight: 600; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  #status { margin-top: 1rem; white-space: pre-wrap; }
+  .error { color: #ff6b6b; }
+</style>
+</head>
+<body>
+<h1>Send a message</h1>
+<label for="member">Recipient</label>
+<select id="member"></select>
+<label for="message">Message</label>
+<textarea id="message" placeholder="Type a message..."></textarea>
+<button id="send" type="button">Send</button>
+<div id="status" role="status"></div>
+<script>
+const memberSelect = document.getElementById("member");
+const messageInput = document.getElementById("message");
+const sendButton = document.getElementById("send");
+const statusEl = document.getElementById("status");
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.className = isError ? "error" : "";
+}
+
+async function loadMembers() {
+  try {
+    const res = await fetch("/api/members");
+    if (!res.ok) throw new Error("Failed to load members");
+    const data = await res.json();
+    memberSelect.innerHTML = "";
+    if (!data.guilds.length) {
+      memberSelect.innerHTML = "<option value=''>No servers found</option>";
+      return;
+    }
+    for (const guild of data.guilds) {
+      const group = document.createElement("optgroup");
+      group.label = guild.name;
+      for (const member of guild.members) {
+        const option = document.createElement("option");
+        option.value = member.id;
+        option.textContent = member.display_name + " (@" + member.name + ")";
+        group.appendChild(option);
+      }
+      memberSelect.appendChild(group);
+    }
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+sendButton.addEventListener("click", async () => {
+  const userId = memberSelect.value;
+  const message = messageInput.value;
+  if (!userId) { setStatus("Pick a recipient first.", true); return; }
+  if (!message.trim()) { setStatus("Write a message first.", true); return; }
+  sendButton.disabled = true;
+  setStatus("Sending...");
+  try {
+    const res = await fetch("/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId, message }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Failed to send message");
+    messageInput.value = "";
+    setStatus("Sent to " + data.recipient + ".");
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    sendButton.disabled = false;
+  }
+});
+
+loadMembers();
+</script>
+</body>
+</html>
+"""
+
+
+def _members_payload(bot_client: discord.Client) -> dict[str, Any]:
+    """Build the JSON payload of server members for the web UI.
+
+    Args:
+        bot_client: The Discord client whose guilds and members are listed.
+
+    Returns:
+        A dictionary with a ``guilds`` list containing each server's members.
+    """
+    guilds: list[dict[str, Any]] = []
+    for guild in sorted(bot_client.guilds, key=lambda g: g.name.lower()):
+        bot_user_id = bot_client.user.id if bot_client.user else None
+        listed_members = sorted(
+            (
+                member
+                for member in guild.members
+                if not member.bot and member.id != bot_user_id
+            ),
+            key=lambda member: member.display_name.lower(),
+        )
+        members = [
+            {
+                "id": str(member.id),
+                "name": member.name,
+                "display_name": member.display_name,
+            }
+            for member in listed_members
+        ]
+        guilds.append(
+            {
+                "id": str(guild.id),
+                "name": guild.name,
+                "members": members,
+            },
+        )
+    return {"guilds": guilds}
+
+
+async def _find_guild_member(
+    bot_client: discord.Client,
+    user_id: int,
+) -> tuple[Guild, Member] | None:
+    """Find a member in a guild the bot is in.
+
+    Args:
+        bot_client: The Discord client.
+        user_id: The Discord user ID to look up.
+
+    Returns:
+        The guild and member if found, otherwise None.
+    """
+    for guild in bot_client.guilds:
+        member = guild.get_member(user_id)
+        if member is not None:
+            return guild, member
+        try:
+            member = await guild.fetch_member(user_id)
+        except HTTPException, NotFound:
+            continue
+        return guild, member
+    return None
+
+
+async def handle_web_index(_request: web.Request) -> web.Response:  # ruff: ignore[unused-async]
+    """Serve the web UI page.
+
+    Returns:
+        The HTML page for the web UI.
+    """
+    return web.Response(text=WEB_UI_HTML, content_type="text/html")
+
+
+async def handle_web_members(request: web.Request) -> web.Response:  # ruff: ignore[unused-async]
+    """Return the JSON list of servers and their members.
+
+    Returns:
+        A JSON response containing the servers and their members.
+    """
+    bot_client: LoviBotClient = request.app["bot"]
+    return web.json_response(_members_payload(bot_client))
+
+
+async def handle_web_send(request: web.Request) -> web.Response:  # ruff: ignore[too-many-return-statements]
+    """Send a direct message to a member of one of the bot's servers.
+
+    Returns:
+        A JSON response indicating success or the error that occurred.
+    """
+    bot_client: LoviBotClient = request.app["bot"]
+    try:
+        payload = await request.json()
+    except ValueError, aiohttp.ContentTypeError:
+        return web.json_response({"error": "Invalid JSON body."}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Invalid JSON body."}, status=400)
+
+    user_id_raw = payload.get("user_id")
+    message = payload.get("message")
+    if not isinstance(user_id_raw, str | int) or not str(user_id_raw).isdigit():
+        return web.json_response({"error": "A valid user_id is required."}, status=400)
+    if not isinstance(message, str) or not message.strip():
+        return web.json_response({"error": "Message cannot be empty."}, status=400)
+
+    found = await _find_guild_member(bot_client, int(user_id_raw))
+    if found is None:
+        return web.json_response(
+            {"error": "That user is not in any server with the bot."},
+            status=404,
+        )
+    _guild, member = found
+    try:
+        await send_chunked_message(member, message)
+    except Forbidden:
+        return web.json_response(
+            {"error": "Cannot send a direct message to that user."},
+            status=403,
+        )
+    except HTTPException as e:
+        return web.json_response(
+            {"error": f"Discord rejected the message: {e}"},
+            status=502,
+        )
+    return web.json_response(
+        {"ok": True, "recipient": member.display_name},
+    )
+
+
+def create_web_app(bot_client: discord.Client) -> web.Application:
+    """Create the aiohttp application for the web UI.
+
+    Args:
+        bot_client: The Discord client used to look up and message members.
+
+    Returns:
+        The configured aiohttp web application.
+    """
+    app = web.Application()
+    app["bot"] = bot_client
+    app.router.add_get("/", handle_web_index)
+    app.router.add_get("/api/members", handle_web_members)
+    app.router.add_post("/api/send", handle_web_send)
+    return app
 
 
 # MARK: /ask command

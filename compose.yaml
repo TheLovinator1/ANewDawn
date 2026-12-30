@@ -9,6 +9,8 @@ services:
     security_opt:
       - no-new-privileges:true
     read_only: true
+    ports:
+      - "18423:18423"
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN?DISCORD_TOKEN is required}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY?DEEPSEEK_API_KEY is required}

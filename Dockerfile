@@ -41,7 +41,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONHASHSEED=random \
-    DATA_DIR=/app/data
+    DATA_DIR=/app/data \
+    WEB_HOST=0.0.0.0 \
+    WEB_PORT=18423
 
 USER app
 

@@ -1,0 +1,10 @@
+{
+  "mcp": {
+    "servers": {
+      "lovibot": {
+        "type": "remote",
+        "url": "http://apollo:18424/mcp"
+      }
+    }
+  }
+}

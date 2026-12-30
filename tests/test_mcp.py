@@ -31,6 +31,8 @@ def test_mcp_server_registers_tools() -> None:
         "list_channels",
         "send_direct_message",
         "send_channel_message",
+        "get_direct_messages",
+        "get_channel_messages",
     }
 
 

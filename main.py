@@ -1941,7 +1941,48 @@ def _list_channels_payload(
     return result
 
 
-def create_mcp_server(bot_client: discord.Client) -> MCPServer:  # ruff: ignore[complex-structure]
+def _message_payload(message: discord.Message) -> dict[str, Any]:
+    """Convert a Discord message into a serializable payload.
+
+    Args:
+        message: The Discord message.
+
+    Returns:
+        A dictionary describing the message.
+    """
+    return {
+        "id": str(message.id),
+        "author_id": str(message.author.id),
+        "author": message.author.display_name,
+        "content": message.content,
+        "timestamp": message.created_at.isoformat(),
+        "is_bot": message.author.bot,
+        "attachments": [attachment.url for attachment in message.attachments],
+    }
+
+
+async def _message_history_payload(
+    channel: DiscordMessageable,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Fetch the most recent messages from a messageable channel.
+
+    Args:
+        channel: The channel or DM to read from.
+        limit: The maximum number of messages to return.
+
+    Returns:
+        Messages ordered oldest to newest.
+    """
+    limit = max(1, min(limit, 100))
+    messages = [message async for message in channel.history(limit=limit)]
+    messages.reverse()
+    return [_message_payload(message) for message in messages]
+
+
+def create_mcp_server(  # ruff: ignore[complex-structure, too-many-statements]
+    bot_client: discord.Client,
+) -> MCPServer:
     """Create the MCP server exposing bot tools.
 
     Args:
@@ -1954,7 +1995,8 @@ def create_mcp_server(bot_client: discord.Client) -> MCPServer:  # ruff: ignore[
         name="anewdawn",
         instructions=(
             "Tools for the ANewDawn Discord bot. Use these to inspect servers, "
-            "members, and channels, and to send direct or channel messages as the bot."
+            "members, and channels, and to read and send direct or channel "
+            "messages as the bot."
         ),
     )
 
@@ -2072,6 +2114,91 @@ def create_mcp_server(bot_client: discord.Client) -> MCPServer:  # ruff: ignore[
             "ok": True,
             "channel_id": str(channel.id),
             "channel": channel.name,
+        }
+
+    @server.tool()
+    async def get_direct_messages(
+        user_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Read recent direct messages between the bot and a server member.
+
+        Args:
+            user_id: The Discord user ID whose DM conversation to read.
+            limit: Maximum number of recent messages to return (1-100).
+
+        Returns:
+            A result object with the messages ordered oldest to newest, or an error.
+        """
+        if not user_id.isdigit():
+            return {"ok": False, "error": "user_id must be a numeric Discord ID."}
+        found = await _find_guild_member(bot_client, int(user_id))
+        if found is None:
+            return {
+                "ok": False,
+                "error": "That user is not in any server with the bot.",
+            }
+        _guild, member = found
+        try:
+            dm_channel = await member.create_dm()
+            messages = await _message_history_payload(dm_channel, limit)
+        except Forbidden:
+            return {
+                "ok": False,
+                "error": "Cannot read direct messages with that user.",
+            }
+        except HTTPException as e:
+            return {"ok": False, "error": f"Discord rejected the request: {e}"}
+        return {
+            "ok": True,
+            "user_id": str(member.id),
+            "user": member.display_name,
+            "messages": messages,
+        }
+
+    @server.tool()
+    async def get_channel_messages(
+        channel_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Read recent messages from a text channel or thread.
+
+        Args:
+            channel_id: The Discord channel or thread ID to read from.
+            limit: Maximum number of recent messages to return (1-100).
+
+        Returns:
+            A result object with the messages ordered oldest to newest, or an error.
+        """
+        if not channel_id.isdigit():
+            return {"ok": False, "error": "channel_id must be a numeric Discord ID."}
+        channel: discord.abc.GuildChannel | discord.Thread | None = None
+        for guild in bot_client.guilds:
+            candidate = guild.get_channel(int(channel_id))
+            if candidate is None:
+                candidate = guild.get_thread(int(channel_id))
+            if candidate is not None:
+                channel = candidate
+                break
+        if not isinstance(channel, discord.TextChannel | discord.Thread):
+            return {
+                "ok": False,
+                "error": "That text channel is not in any server with the bot.",
+            }
+        try:
+            messages = await _message_history_payload(channel, limit)
+        except Forbidden:
+            return {
+                "ok": False,
+                "error": "The bot does not have permission to read messages there.",
+            }
+        except HTTPException as e:
+            return {"ok": False, "error": f"Discord rejected the request: {e}"}
+        return {
+            "ok": True,
+            "channel_id": str(channel.id),
+            "channel": channel.name,
+            "messages": messages,
         }
 
     return server
